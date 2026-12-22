@@ -3,6 +3,7 @@ package app.template.patches.gboard.voice
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
+import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.classDefByOrNull
 import app.morphe.patcher.patch.classDefForEach
@@ -17,7 +18,13 @@ import com.android.tools.smali.dexlib2.iface.reference.StringReference
 
 private const val NO_NET_EXT = "Lapp/template/extension/gboard/OnlineFeatures;"
 private const val NET_GUARD = "Lapp/template/extension/gboard/NetGuard;"
-private const val GIF_MODULE = "GifAccessPointProviderModule"
+private const val NO_NETWORK = "Lapp/template/extension/gboard/NoNetwork;"
+
+private val NETWORK_PERMISSIONS = listOf(
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.ACCESS_WIFI_STATE",
+)
 
 // Gboard modules that only work online. Found by the name each module logs with.
 private val ONLINE_MODULES = listOf(
@@ -54,19 +61,28 @@ private val ONLINE_SETTINGS = mapOf(
 @Suppress("unused")
 val removeNetworkAccessPatch = patch(
     name = "Remove network access",
-    description = "Experimental. Filters the connections Gboard makes and hides features that need the " +
-        "internet (stickers, Emoji Kitchen, Translate, writing tools, share/rate/help, usage sharing). " +
-        "Not a guaranteed block: for that, turn off Gboard's network access in Android settings. " +
-        "Adds a GIF search switch.",
+    description = "Removes Gboard's network permissions and hides features that need the internet (GIFs, " +
+        "stickers, Emoji Kitchen, Translate, writing tools, share/rate/help, usage sharing). Google Play " +
+        "services and Speech Services are separate apps and keep their own access.",
     default = true,
 ) {
     compatibleWith(COMPATIBILITY_GBOARD)
     extendWith("extensions/extension.mpe")
 
     execute {
-        // --- 1) Every connection Gboard makes goes through NetGuard. With the GIF search switch off it
-        //        blocks everything; on, only Tenor GIF search/categories and GIF images.
+        // --- 1) No network permissions. Code that still tries gets an ordinary "offline" answer instead of
+        //        the exceptions Android throws for a missing permission.
+        resourceXml("AndroidManifest.xml").use { manifest ->
+            val hits = manifest.elements().filter { e ->
+                e.tag.startsWith("uses-permission") && e.attribute("android:name") in NETWORK_PERMISSIONS
+            }.toList()
+            if (hits.none { it.attribute("android:name") == "android.permission.INTERNET" }) {
+                throw PatchException("Internet permission not found")
+            }
+            hits.forEach { it.remove() }
+        }
         installNetGuard()
+        disableHttpEngines()
         hookGboardPrefs()
 
         // --- 2) Never load the online-only modules: give each one a condition that is never met.
@@ -106,8 +122,7 @@ val removeNetworkAccessPatch = patch(
         val impl = classField[1] // the implementation class (both are the same for these modules)
         if ((ctor.implementation?.registerCount ?: 0) - 2 < 3) throw PatchException("module definition: no free registers")
 
-        val gifClass = moduleClasses.getValue(GIF_MODULE)
-        val checks = (moduleClasses - GIF_MODULE).values.toSet().joinToString("\n") { t ->
+        val checks = moduleClasses.values.toSet().joinToString("\n") { t ->
             "const-class v1, $t\nif-eq v0, v1, :mp_block"
         }
         mutableClassDefBy(defClass).methods.first { it.name == "<init>" && it.parameterTypes.size == 1 }.apply {
@@ -116,18 +131,11 @@ val removeNetworkAccessPatch = patch(
                 """
                     invoke-static {}, $NO_NET_EXT->forceOffOnce()V
                     iget-object v0, p1, $builderType->$impl:Ljava/lang/Class;
-                    const-class v1, $gifClass
-                    if-eq v0, v1, :mp_gif
                     $checks
                     goto :mp_keep
-                    :mp_gif
-                    sget-object v2, $NO_NET_EXT->GIF:Ljava/util/function/BiPredicate;
-                    const-string v1, "mp_gif_search"
-                    goto :mp_cond
                     :mp_block
                     sget-object v2, $NO_NET_EXT->NEVER:Ljava/util/function/BiPredicate;
                     const-string v1, "mp_online_feature"
-                    :mp_cond
                     iget-object v0, p1, $builderType->${condField.name}:$condType
                     if-nez v0, :mp_have
                     new-instance v0, $condType
@@ -140,27 +148,7 @@ val removeNetworkAccessPatch = patch(
             )
         }
 
-        // --- 3) The GIF search switch, at the top of Emojis, stickers & GIFs.
-        resourceXml("res/xml/setting_expression.xml").use { xml ->
-            xml.elements("PreferenceScreen").first().insertChild(0, "SwitchPreferenceCompat") {
-                setAttribute("android:key", "mp_gif_search")
-                setAttribute("android:defaultValue", "false")
-                setAttribute("android:title", "GIF search")
-                setAttribute(
-                    "android:summary",
-                    "Off: Gboard's connections are filtered (experimental, not guaranteed).\n" +
-                        "On: GIF search is allowed.\n\n" +
-                        "Each GIF search sends to Google (Tenor):\n" +
-                        "\u2022 your search words\n" +
-                        "\u2022 your language and country\n" +
-                        "\u2022 Gboard's app key and ID\n" +
-                        "\u2022 your IP address\n\n" +
-                        "GIF categories and images also load from Tenor. For a guaranteed block, turn off Gboard's network access in Android settings.",
-                )
-            }
-        }
-
-        // --- 4) Settings entries for those features. Keys are string references (obfuscated names),
+        // --- 3) Settings entries for those features. Keys are string references (obfuscated names),
         //        so resolve them through values/strings.xml.
         val strings = mutableMapOf<String, String>()
         resourceXml("res/values/strings.xml").use { xml ->
@@ -185,9 +173,8 @@ val removeNetworkAccessPatch = patch(
 }
 
 /**
- * Routes every outgoing connection in Gboard through NetGuard: URL strings given to Cronet /
- * HttpEngine (requests and bidirectional streams), URLs opened with openConnection/openStream, and
- * raw socket connects.
+ * Routes every outgoing connection in Gboard through NetGuard (HTTP requests, URLs, sockets, host
+ * lookups), and its connectivity checks and job scheduling through NoNetwork.
  */
 private fun installNetGuard() {
     var sites = 0
@@ -199,6 +186,13 @@ private fun installNetGuard() {
             val insns = m.implementation?.instructions?.toList() ?: return@forEach
             val edits = insns.withIndex().mapNotNull { (i, insn) -> guardKind(insn)?.let { i to it } }
             edits.sortedByDescending { it.first }.forEach { (i, kind) ->
+                if (kind == "replace") {
+                    val c = insns[i] as FiveRegisterInstruction // plain calls only, see guardKind
+                    val regs = listOf(c.registerC, c.registerD, c.registerE).take(c.registerCount).joinToString { "v$it" }
+                    m.replaceInstruction(i, "invoke-static {$regs}, ${replacement(insns[i])}")
+                    sites++
+                    return@forEach
+                }
                 val call = insns[i] as FiveRegisterInstruction
                 val (reg, smali) = when (kind) {
                     "str" -> call.registerD to "url(Ljava/lang/String;)Ljava/lang/String;"
@@ -214,11 +208,15 @@ private fun installNetGuard() {
             }
         }
     }
-    if (sites < 10) throw PatchException("NetGuard: only $sites network call sites found")
+    if (sites < 40) throw PatchException("NetGuard: only $sites network call sites found")
 }
 
 private fun guardKind(insn: com.android.tools.smali.dexlib2.iface.instruction.Instruction): String? {
     val op = insn.opcode
+    if (replacement(insn) != null) {
+        if (insn !is FiveRegisterInstruction) throw PatchException("NetGuard: unexpected call shape")
+        return "replace"
+    }
     if (op != Opcode.INVOKE_VIRTUAL && op != Opcode.INVOKE_SUPER && op != Opcode.INVOKE_INTERFACE) return null
     val ref = (insn as ReferenceInstruction).reference as? MethodReference ?: return null
     val params = ref.parameterTypes.map(CharSequence::toString)
@@ -232,5 +230,48 @@ private fun guardKind(insn: com.android.tools.smali.dexlib2.iface.instruction.In
         ref.name == "createSocket" && params.firstOrNull() == "Ljava/lang/String;" -> "host"
         ref.name == "createSocket" && params.firstOrNull() == "Ljava/net/InetAddress;" -> "addr"
         else -> null
+    }
+}
+
+/** The stand-in for calls that need a network permission: same arguments, the receiver first. */
+private fun replacement(insn: com.android.tools.smali.dexlib2.iface.instruction.Instruction): String? {
+    val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference ?: return null
+    val params = ref.parameterTypes.joinToString("")
+    return when (ref.definingClass) {
+        "Landroid/net/ConnectivityManager;" -> "$NO_NETWORK->${ref.name}(${ref.definingClass}$params)${ref.returnType}"
+        "Landroid/app/job/JobScheduler;" ->
+            if (ref.name == "schedule") "$NO_NETWORK->schedule(${ref.definingClass}$params)${ref.returnType}" else null
+        "Ljava/net/InetAddress;" -> when (ref.name) {
+            "getByName" -> "$NET_GUARD->byName($params)${ref.returnType}"
+            "getAllByName" -> "$NET_GUARD->allByName($params)${ref.returnType}"
+            else -> null
+        }
+        else -> null
+    }
+}
+
+/**
+ * The native HTTP engines (Play services' Cronet and Android's HttpEngine) check the network on their
+ * own threads, outside Gboard's code. Report them as unavailable: Gboard already handles phones
+ * without them.
+ */
+private fun disableHttpEngines() {
+    listOf(
+        "Lcom/google/android/gms/net/PlayServicesCronetProvider;",
+        "Lorg/chromium/net/impl/HttpEngineNativeProvider;",
+    ).forEach { type ->
+        val cd = classDefByOrNull(type) ?: throw PatchException("HTTP engine provider $type not found")
+        mutableClassDefBy(cd).methods.apply {
+            single { it.name == "isEnabled" && it.parameterTypes.isEmpty() }
+                .addInstructions(0, "const/4 v0, 0x0\nreturn v0")
+            single { it.name == "createBuilder" && it.parameterTypes.isEmpty() }.addInstructions(
+                0,
+                """
+                    new-instance v0, Ljava/lang/IllegalStateException;
+                    invoke-direct {v0}, Ljava/lang/IllegalStateException;-><init>()V
+                    throw v0
+                """,
+            )
+        }
     }
 }

@@ -9,19 +9,8 @@ import java.util.function.BiPredicate;
 /** Module conditions for Gboard's online features. */
 @SuppressWarnings({"unused", "deprecation"})
 public final class OnlineFeatures {
-    /** "GIF search" switch in Emojis, stickers & GIFs settings (off by default). */
-    public static final String GIF_KEY = "mp_gif_search";
-
     /** Never met: keeps an online-only module unloaded. */
     public static final BiPredicate<Object, Object> NEVER = (a, b) -> false;
-
-    /** Met while the GIF search switch is on. */
-    public static final BiPredicate<Object, Object> GIF = (a, b) -> {
-        boolean on = gifEnabled();
-        VoiceDiagnostics.note("GIF module check: switch " + (on ? "on" : "off")
-                + " (prefs=" + (a == null ? "null" : a.getClass().getName()) + ", key=" + b + ")");
-        return on;
-    };
 
     /**
      * Settings that are hidden by the patch because they need the internet or send data, forced
@@ -73,10 +62,6 @@ public final class OnlineFeatures {
             if (e != null) e.apply();
         } catch (Throwable ignored) {
         }
-    }
-
-    public static boolean gifEnabled() {
-        return GboardPrefs.getBoolean(GIF_KEY, false);
     }
 
     @SuppressLint({"PrivateApi", "DiscouragedPrivateApi"})
