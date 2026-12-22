@@ -44,4 +44,12 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/build')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.mpp --verify-tag --title "gboard-offline-voice $VERSION" --notes-file notes.md
+        run: |
+          title="gboard-offline-voice $VERSION"
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            # Release made on the website: add the file and the notes to it.
+            gh release upload "$GITHUB_REF_NAME" dist/*.mpp --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "$title" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.mpp --verify-tag --title "$title" --notes-file notes.md
+          fi
