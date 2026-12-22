@@ -1,6 +1,6 @@
 Optional: Gboard's English punctuation/emoji files (Google's, not included).
 
-Put them here to bundle them in the .mpp. Without them, the app downloads them once from
+Put them here to bundle them in the .mpp. Without them, they are downloaded while patching from
 https://dl.google.com/gboard/klp/experiment/smartdictation/en/
 
 - punctuation_model.tflite

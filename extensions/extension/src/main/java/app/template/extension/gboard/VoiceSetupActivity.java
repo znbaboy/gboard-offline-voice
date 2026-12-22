@@ -58,9 +58,6 @@ public final class VoiceSetupActivity extends Activity {
     private TextView packStatus;
     private ProgressBar packProgress;
     private View packRow;
-    private TextView filesStatus;
-    private ProgressBar filesProgress;
-    private boolean filesBusy;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -102,18 +99,7 @@ public final class VoiceSetupActivity extends Activity {
         packStatus = (TextView) packRow.getTag();
         root.addView(packRow);
 
-        // Builds without Google's formatter files bundled get them from Google once.
-        boolean bundled = SmartDictationData.bundled(this);
-        if (!bundled) {
-            filesProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-            filesProgress.setIndeterminate(true);
-            filesProgress.setVisibility(View.GONE);
-            filesProgress.setIndeterminateTintList(ColorStateList.valueOf(cAccent));
-            View files = row("3. Punctuation & emoji files", "", v -> downloadFiles(), filesProgress);
-            filesStatus = (TextView) files.getTag();
-            root.addView(files);
-        }
-        root.addView(row((bundled ? "3" : "4") + ". Restart Gboard", "Tap to restart Gboard now. Needed once after setup. "
+        root.addView(row("3. Restart Gboard", "Tap to restart Gboard now. Needed once after setup. "
                 + "The colorful mic means advanced voice typing is on.", v -> {
             finishAffinity();
             Process.killProcess(Process.myPid());
@@ -196,41 +182,7 @@ public final class VoiceSetupActivity extends Activity {
         }
     }
 
-    private void showFiles() {
-        if (filesStatus == null || filesBusy) return;
-        if (SmartDictationData.ready(this)) {
-            filesStatus.setText("Downloaded \u00b7 ready");
-        } else {
-            filesStatus.setText("Not downloaded \u00b7 tap to get them from Google (about 5 MB, one time). "
-                    + "Gboard's network must be allowed in Android settings while it downloads.");
-        }
-    }
-
-    private void downloadFiles() {
-        if (filesBusy) return;
-        filesBusy = true;
-        filesStatus.setText("Downloading\u2026");
-        filesProgress.setVisibility(View.VISIBLE);
-        new Thread(() -> {
-            String err = null;
-            try {
-                SmartDictationData.download(getApplicationContext());
-            } catch (Throwable t) {
-                err = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
-                VoiceDiagnostics.note("formatter download FAILED: " + t);
-            }
-            final String e = err;
-            main.post(() -> {
-                filesBusy = false;
-                filesProgress.setVisibility(View.GONE);
-                if (e == null) showFiles();
-                else filesStatus.setText("Download failed \u00b7 " + e + "\nCheck Gboard's network access, then tap to retry.");
-            });
-        }, "mp-sd-download").start();
-    }
-
     private void refresh() {
-        showFiles();
         boolean app = appInstalled();
         packRow.setEnabled(app);
         packRow.setAlpha(app ? 1f : 0.5f);
@@ -245,34 +197,78 @@ public final class VoiceSetupActivity extends Activity {
     /** Asks Speech Services' language-pack details receiver (public broadcast) what's installed. */
     private void queryPack() {
         Intent i = new Intent("android.speech.action.GET_LANGUAGE_DETAILS");
-        i.setComponent(new ComponentName(TTS, TTS_DETAILS));
+        i.setComponent(detailsReceiver());
+        // Speech Services ignores the question without these two.
+        i.putExtra("com.google.recognition.extra.RETURN_OFFLINE_LANGUAGE_DETAILS", true);
+        i.putExtra("calling_package", getPackageName());
         try {
             sendOrderedBroadcast(i, null, new BroadcastReceiver() {
                 @Override public void onReceive(Context c, Intent intent) {
                     Bundle b = getResultExtras(true);
+                    boolean answered = !b.isEmpty();
+                    noteOnce(answered ? "pack check answer: " + b.keySet() + " (code " + getResultCode() + ")"
+                            : "pack check: Speech Services sent no answer (code " + getResultCode()
+                                    + ", " + getResultData() + ")");
                     showPack(has(b, "com.google.recognition.extra.OFFLINE_AVAILABLE_LANGUAGES"),
-                            has(b, "com.google.recognition.extra.OFFLINE_PENDING_LANGUAGES"), b.isEmpty());
+                            has(b, "com.google.recognition.extra.OFFLINE_PENDING_LANGUAGES"), answered);
                 }
             }, main, Activity.RESULT_OK, null, null);
         } catch (Throwable t) {
-            packStatus.setText("Couldn't check: " + t.getClass().getSimpleName());
+            noteOnce("pack check failed: " + t);
+            showPack(false, false, false);
         }
     }
 
-    private void showPack(boolean installed, boolean pending, boolean noAnswer) {
-        if (installed) {
-            packStatus.setText("Installed \u00b7 ready for offline voice typing\nTap to check it in Speech Services");
+    /** Speech Services' details receiver, looked up so a renamed class still works. */
+    private ComponentName detailsReceiver() {
+        try {
+            Intent q = new Intent("android.speech.action.GET_LANGUAGE_DETAILS").setPackage(TTS);
+            java.util.List<android.content.pm.ResolveInfo> r = getPackageManager().queryBroadcastReceivers(q, 0);
+            if (r != null && !r.isEmpty() && r.get(0).activityInfo != null) {
+                return new ComponentName(TTS, r.get(0).activityInfo.name);
+            }
+        } catch (Throwable ignored) {
+        }
+        return new ComponentName(TTS, TTS_DETAILS);
+    }
+
+    private String lastNote;
+
+    private void noteOnce(String line) {
+        if (line.equals(lastNote)) return;
+        lastNote = line;
+        VoiceDiagnostics.note(line);
+    }
+
+    /**
+     * Speech Services' answer first; when it doesn't say "installed", Gboard's own check (the same
+     * one that decides the colorful mic) fills in.
+     */
+    private void showPack(boolean installed, boolean pending, boolean answered) {
+        int elig = VoiceDiagnostics.lastEligibility();
+        if (installed || (!pending && elig == 1)) {
+            packStatus.setText(installed
+                    ? "Installed \u00b7 ready for offline voice typing\nTap to check it in Speech Services"
+                    : "Installed \u00b7 confirmed by Gboard\nTap to check it in Speech Services");
             packProgress.setVisibility(View.GONE);
             polling = false;
             return;
         }
-        if (pending) {
+        if (pending || elig == 39) {
             packStatus.setText("Downloading in Speech Services\u2026\nTap to open the download");
             packProgress.setIndeterminate(true);
             packProgress.setVisibility(View.VISIBLE);
         } else {
-            packStatus.setText(noAnswer ? "Unknown \u00b7 Speech Services didn't answer"
-                    : "Not installed \u00b7 tap to download");
+            String text;
+            if (elig == 50 || elig == 42 || elig == 19 || elig == 28) {
+                text = "Not supported by this Speech Services version \u00b7 update it, then tap to download";
+            } else if (answered || elig == 38 || elig == 18) {
+                text = "Not installed \u00b7 tap to download";
+            } else {
+                text = "Couldn't check \u00b7 tap to open it in Speech Services.\n"
+                        + "Or try the test box below: a colorful mic means it's ready.";
+            }
+            packStatus.setText(text);
             packProgress.setVisibility(View.GONE);
         }
         // Keep checking while the screen is open, so the status updates when the download finishes.

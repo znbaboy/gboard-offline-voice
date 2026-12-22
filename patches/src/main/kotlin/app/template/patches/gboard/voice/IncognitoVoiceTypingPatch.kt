@@ -10,7 +10,6 @@ import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.classDefForEach
 import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
-import app.morphe.patcher.patch.resourceXml
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.ClassDef
@@ -45,15 +44,14 @@ private fun Method.paramRegister(index: Int): Int {
 @Suppress("unused")
 val incognitoVoiceTypingPatch = patch(
     name = "Allow voice typing in incognito",
-    description = "Shows the mic key and allows voice typing in incognito mode, with an on/off switch " +
-        "in Voice typing settings. Based on adobo (jkennethcarino), rewritten for Gboard 18.6.",
+    description = "Shows the mic key and allows voice typing in incognito mode. " +
+        "Based on adobo (jkennethcarino), rewritten for Gboard 18.6.",
     default = true,
 ) {
     compatibleWith(COMPATIBILITY_GBOARD)
     extendWith("extensions/extension.mpe")
 
     execute {
-        hookGboardPrefs()
         // 1) Mic key availability: Gboard's static check
         //    isVoiceUnavailable(Context, EditorInfo, boolean incognito): Z
         //    returns true when the incognito argument is true. It is the only static
@@ -90,7 +88,7 @@ val incognitoVoiceTypingPatch = patch(
         }.apply {
             val reg = paramRegister(2)
             if (reg > 15) throw PatchException("Unexpected mic availability check registers")
-            // Treat the session as non-incognito for this check while the switch is on.
+            // Treat the session as non-incognito for this check.
             addInstructions(0, "invoke-static {v$reg}, $EXT->filter(Z)Z\nmove-result v$reg")
         }
 
@@ -145,24 +143,5 @@ val incognitoVoiceTypingPatch = patch(
             }
         }
         if (writes == 0) throw PatchException("Dictation incognito flag write not found")
-
-        // 3) The switch, in Voice typing settings.
-        var added = 0
-        listOf("res/xml/setting_voice.xml", "res/xml/setting_traditional_voice.xml").forEach { path ->
-            resourceXml(path).use { xml ->
-                val screen = xml.elements("PreferenceScreen").first()
-                val useVoiceKey = screen.children.firstOrNull { it.tag.endsWith("ColoredBackgroundSwitchPreference") }
-                    ?.attribute("android:key")
-                screen.appendChild("SwitchPreferenceCompat") {
-                    if (useVoiceKey != null) setAttribute("android:dependency", useVoiceKey)
-                    setAttribute("android:key", "mp_voice_incognito")
-                    setAttribute("android:defaultValue", "true")
-                    setAttribute("android:title", "Voice typing in incognito")
-                    setAttribute("android:summary", "Allow the mic in incognito / private fields")
-                }
-                added++
-            }
-        }
-        if (added == 0) throw PatchException("Voice settings screens not found")
     }
 }

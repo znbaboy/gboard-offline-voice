@@ -1,0 +1,47 @@
+name: Build
+
+# Every push to main is built. Pushing a build* tag also publishes a release
+# with the newest section of CHANGELOG.md as its notes.
+on:
+  push:
+    branches: [main]
+    tags: ['build*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :patches:buildAndroid --no-daemon
+          version=$(sed -n 's/^version = //p' gradle.properties)
+          mkdir dist
+          cp "patches/build/libs/patches-$version.mpp" "dist/gboard-advanced-voice-$version.mpp"
+          awk '/^## /{n++; next} n==1' CHANGELOG.md > notes.md
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gboard-advanced-voice-${{ env.VERSION }}
+          path: dist/*.mpp
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/build')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.mpp --verify-tag --title "gboard-offline-voice $VERSION" --notes-file notes.md

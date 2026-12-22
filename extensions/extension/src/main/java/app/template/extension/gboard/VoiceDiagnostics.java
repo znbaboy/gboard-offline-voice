@@ -26,6 +26,10 @@ public final class VoiceDiagnostics {
     private static final Map<Integer, String> NAMES = new HashMap<>();
     private static final Pattern ELIGIBILITY = Pattern.compile("(eligibility: )(-?\\d+)");
     private static volatile boolean loaded;
+    /** Gboard's own latest English (US) eligibility answer (-1 = not seen yet). */
+    private static volatile int lastEligibility = -1;
+    private static final Pattern GBOARD_ELIGIBILITY = Pattern.compile(
+            "(?:AssistantDictationEligibility\\(config, en-US\\) = |Handshake done; eligibility: )(\\d+)");
     private static long lastWrite;
 
     static {
@@ -117,9 +121,35 @@ public final class VoiceDiagnostics {
                 }
             }
             if (text.contains("text=") || text.contains("transcript")) return; // never keep dictated text
+            track(text);
             add(nameEligibility(text));
         } catch (Throwable ignored) {
         }
+    }
+
+    private static void track(String line) {
+        Matcher m = GBOARD_ELIGIBILITY.matcher(line);
+        if (m.find()) lastEligibility = Integer.parseInt(m.group(1));
+    }
+
+    /**
+     * Gboard's latest eligibility for English (US) voice typing, or -1 if unknown. Reads the saved
+     * log too: the keyboard and the settings screen may run in different processes.
+     */
+    static int lastEligibility() {
+        int found = lastEligibility;
+        try {
+            File f = file();
+            if (f != null && f.isFile()) {
+                String all = new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+                Matcher m = GBOARD_ELIGIBILITY.matcher(all);
+                int fromFile = -1;
+                while (m.find()) fromFile = Integer.parseInt(m.group(1));
+                if (fromFile != -1) found = fromFile;
+            }
+        } catch (Throwable ignored) {
+        }
+        return found;
     }
 
     static String nameEligibility(String text) {
@@ -172,9 +202,14 @@ public final class VoiceDiagnostics {
             File f = file();
             if (f == null || !f.isFile()) return;
             byte[] b = java.nio.file.Files.readAllBytes(f.toPath());
+            int live = lastEligibility; // a value seen in this process wins over the saved log
             for (String l : new String(b, StandardCharsets.UTF_8).split("\n")) {
-                if (!l.isEmpty()) LINES.addLast(l);
+                if (!l.isEmpty()) {
+                    LINES.addLast(l);
+                    track(l);
+                }
             }
+            if (live != -1) lastEligibility = live;
             while (LINES.size() > MAX_LINES) LINES.removeFirst();
         } catch (Throwable ignored) {
         }

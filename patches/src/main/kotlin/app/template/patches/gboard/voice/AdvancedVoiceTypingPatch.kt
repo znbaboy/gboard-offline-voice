@@ -27,6 +27,7 @@ import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
@@ -70,11 +71,23 @@ private val FLAG_OVERRIDES = listOf(
     FlagOverride("enable_advanced_features_in_consolidated_sd_stack", "enabled", true),
     // Install/load the dictation native split.
     FlagOverride("enable_dictation_feature_split_install", "enabled", false),
-    // (enable_soda_longform_experiment is left at Gboard's default: with it forced on, Speech Services
-    // reported its downloaded en-US offline model as "language not supported".)
     // Keep it on-device: speech provider = Speech Services by Google, never Google's server (S3).
     FlagOverride("asr_provider", "onDeviceAsrProvider", true),
     FlagOverride("enable_s3_as_fallback_in_smart_dictation", "disabled", true),
+    // Gboard's own fixes, off by default: tidy spaces around punctuation, no stray space before the
+    // final punctuation mark.
+    FlagOverride("enable_punctuation_spacing_normalization", "enabled", true),
+    FlagOverride("strip_left_context_trailing_whitespace_for_last_punctuation", "enabled", true),
+    // Faster lookups of alternative words (the underline suggestions).
+    FlagOverride("use_trie_for_speech_alternatives", "enabled", true),
+    // Fewer repeated "is the language pack there?" calls to Speech Services (quicker mic start).
+    FlagOverride("cache_and_coalesce_sbg_availability_checks", "enabled", true),
+    // Learning from corrections: when a dictated word is fixed by hand, Gboard's own engine works out the
+    // correction and keeps it on the phone to recognize that word next time. "Data share" is the part
+    // that watches for corrections; its only receiver is Gboard's local store.
+    FlagOverride("enable_nga_data_share", "enabled", true, nga = true),
+    // ... also when a message is sent, which clears the field before Gboard has looked at it.
+    FlagOverride("enable_handle_input_context_reloaded", "enabled", true, nga = true),
 )
 
 private const val SPEECH_SERVICES_PACKAGE = "com.google.android.tts"
@@ -99,6 +112,8 @@ val advancedVoiceTypingPatch = patch(
         val sdClinit = SmartDictationFlagsFingerprint.originalMethod.implementation!!.instructions.toList()
         val ngaClinit = NgaFlagsFingerprint.originalMethod.implementation!!.instructions.toList()
         fun Instruction.string() = ((this as? ReferenceInstruction)?.reference as? StringReference)?.string
+        fun Instruction.method() = (this as? ReferenceInstruction)?.reference as? MethodReference
+        fun Instruction.field() = (this as? ReferenceInstruction)?.reference as? FieldReference
         val fields = FLAG_OVERRIDES.mapNotNull { flag ->
             val clinit = if (flag.nga) ngaClinit else sdClinit
             val nameIndex = clinit.indexOfFirst { it.string() == flag.name }
@@ -143,10 +158,12 @@ val advancedVoiceTypingPatch = patch(
                     // flag.g() returns the current value: invoke-interface {vFlag}, ...->g()Ljava/lang/Object;
                     val call = (s + 1 until minOf(s + 7, insns.size)).firstOrNull { j ->
                         val c = insns[j]
-                        (c.opcode == Opcode.INVOKE_INTERFACE || c.opcode == Opcode.INVOKE_VIRTUAL) &&
+                        val range = c.opcode == Opcode.INVOKE_INTERFACE_RANGE || c.opcode == Opcode.INVOKE_VIRTUAL_RANGE
+                        (range || c.opcode == Opcode.INVOKE_INTERFACE || c.opcode == Opcode.INVOKE_VIRTUAL) &&
                             ((c as ReferenceInstruction).reference as MethodReference).let {
                                 it.name == "g" && it.parameterTypes.isEmpty() && it.returnType == "Ljava/lang/Object;"
-                            } && (c as FiveRegisterInstruction).registerC == flagReg
+                            } && (if (range) (c as RegisterRangeInstruction).startRegister
+                                else (c as FiveRegisterInstruction).registerC) == flagReg
                     }
                     if (call != null && call + 1 < insns.size && insns[call + 1].opcode == Opcode.MOVE_RESULT_OBJECT) {
                         val reg = (insns[call + 1] as OneRegisterInstruction).registerA
@@ -316,22 +333,14 @@ val advancedVoiceTypingPatch = patch(
         }
         if (localeHooks == 0) throw PatchException("SbG config constructor not found")
 
-        // 5) Gboard asks Speech Services for an offline model that has SPOKEN_PUNCTUATION +
-        //    OFFENSIVE_WORD_MASKING (the Pixel-pack features); the installed pack lacks them, so Speech
-        //    Services answers "language not supported" (eligibility 50). Instead of dropping all
-        //    features (which left punctuation to Gboard's text-only formatter), request the recognizer's
-        //    own audio-based models: UNSPOKEN_PUNCTUATION (automatic punctuation from prosody/pauses) and
-        //    CAPITALIZATION. If the pack supports them, punctuation/caps come from the native model.
-        var featureEnum: ClassDef? = null
-        classDefForEach { cd ->
-            if (featureEnum != null) return@classDefForEach
-            val clinit = cd.methods.firstOrNull { it.name == "<clinit>" } ?: return@classDefForEach
-            val ss = clinit.implementation?.instructions?.mapNotNull { it.string() }?.toSet() ?: return@classDefForEach
-            if ("FEATURE_SPOKEN_PUNCTUATION" in ss && "FEATURE_OFFENSIVE_WORD_MASKING" in ss && "FEATURE_LANG_ID" in ss) {
-                featureEnum = cd
-            }
-        }
-        val enumDef = featureEnum ?: throw PatchException("Speech feature enum not found")
+        // 5) Gboard only offers voice typing when Speech Services' offline model has SPOKEN_PUNCTUATION and
+        //    OFFENSIVE_WORD_MASKING; the downloadable English pack lacks them, so the answer is "language
+        //    not supported" (eligibility 50). The recognition request itself doesn't use this set by
+        //    default, and Gboard's own files handle punctuation, so only the availability check changes.
+        // 5a) The class holding that feature set.
+        val featureNames = listOf("FEATURE_SPOKEN_PUNCTUATION", "FEATURE_OFFENSIVE_WORD_MASKING")
+        val enumDef = methodsWithString(*featureNames.toTypedArray(), "FEATURE_LANG_ID")
+            .singleOrNull { it.second.name == "<clinit>" }?.first ?: throw PatchException("Speech feature enum not found")
         fun enumField(constName: String): FieldReference {
             val insns = enumDef.methods.first { it.name == "<clinit>" }.implementation!!.instructions.toList()
             val s = insns.indexOfFirst { it.string() == constName }
@@ -345,33 +354,18 @@ val advancedVoiceTypingPatch = patch(
             }
             return (insns[put] as ReferenceInstruction).reference as FieldReference
         }
-        val pixelOnly = listOf(enumField("FEATURE_SPOKEN_PUNCTUATION"), enumField("FEATURE_OFFENSIVE_WORD_MASKING"))
-        val nativePunct = enumField("FEATURE_UNSPOKEN_PUNCTUATION")
-        val nativeCaps = enumField("FEATURE_CAPITALIZATION")
-        // 5a) Set the shared feature set to the recognizer's audio-based models. This set is used by
-        //     the recognition request (so the model punctuates/capitalizes) AND by the availability
-        //     check (which would reject them -> eligibility 50); 5b fixes the availability side.
-        var swsClass: String? = null
-        var featureSets = 0
+        val pixelOnly = featureNames.map(::enumField)
+        val featureSets = mutableListOf<String>()
         classDefForEach { cd ->
-            val clinit = cd.methods.firstOrNull { it.name == "<clinit>" } ?: return@classDefForEach
-            val insns = clinit.implementation?.instructions?.toList() ?: return@classDefForEach
+            val insns = cd.methods.firstOrNull { it.name == "<clinit>" }?.implementation?.instructions?.toList()
+                ?: return@classDefForEach
             if (insns.size != 6) return@classDefForEach
-            val sgetIdx = insns.withIndex().filter { it.value.opcode == Opcode.SGET_OBJECT }
-            val reads = sgetIdx.map { (it.value as ReferenceInstruction).reference as FieldReference }
+            val reads = insns.filter { it.opcode == Opcode.SGET_OBJECT }.map { it.field()!! }
             if (reads.size != 2 || !pixelOnly.all { p -> reads.any { it.matches(p) } }) return@classDefForEach
-            val m = mutable(cd, clinit)
-            listOf(nativePunct, nativeCaps).forEachIndexed { i, field ->
-                val idx = sgetIdx[i].index
-                val reg = (insns[idx] as OneRegisterInstruction).registerA
-                m.replaceInstruction(idx, "sget-object v$reg, ${field.definingClass}->${field.name}:${field.type}")
-            }
-            swsClass = (insns[insns.indexOfFirst { it.opcode == Opcode.SPUT_OBJECT }] as ReferenceInstruction)
-                .let { (it.reference as FieldReference).definingClass }
-            featureSets++
+            featureSets += insns.first { it.opcode == Opcode.SPUT_OBJECT }.field()!!.definingClass
         }
-        if (featureSets != 1) throw PatchException("Required speech feature set not found ($featureSets)")
-        val swsField = swsClass!!
+        val swsField = featureSets.singleOrNull()
+            ?: throw PatchException("Required speech feature set not found (${featureSets.size})")
 
         // 5b) The SbG model-availability request (the builder that reads the feature set AND references
         //     the Luyg availability-request proto) must NOT require these features, or Speech Services
@@ -523,61 +517,75 @@ val advancedVoiceTypingPatch = patch(
             }
         }
 
-        // c) Ship the files as assets (assets/mp_sd/en/...) when the build has them (they're Google's,
-        //    so a public build may leave them out); the extension copies them to files/ on first use.
-        //    Without them, the setup screen downloads them from Google once.
-        val bundled = listOf(
-            "punctuation_model.tflite", "capitalization_model.tflite", "capitalization_vocab.txt",
-            "spoken_punctuation_model.tflite", "spoken_punctuation_config.binarypb",
-            "spoken_emojis_patterns.binarypb", "corrections_query_alternatives.binarypb",
-        ).count { name ->
-            val input = SpeechServicesAnchor::class.java.classLoader.getResourceAsStream("gboard/sd/en/$name")
-                ?: return@count false
+        // c) Put the files in the APK (assets/mp_sd/en/...); the extension copies them to files/ on first
+        //    use. They're Google's, so public builds don't carry them: they are fetched from Google's own
+        //    download location while patching. Gboard itself never has to go online for them.
+        FORMATTER_FILE_HASHES.keys.forEach { name ->
             val out = resourceFile("assets/mp_sd/en/$name")
             out.parentFile.mkdirs()
-            input.use { i -> out.outputStream().use { o -> i.copyTo(o) } }
-            true
+            val bundled = SpeechServicesAnchor::class.java.classLoader.getResourceAsStream("gboard/sd/en/$name")
+            if (bundled != null) bundled.use { i -> out.outputStream().use { o -> i.copyTo(o) } }
+            else downloadGoogleFile("$FORMATTER_FILES$name", FORMATTER_FILE_HASHES.getValue(name), out)
         }
-        if (bundled != 0 && bundled != 7) throw PatchException("Only $bundled of 7 formatter files bundled")
 
-        // --- Keep the final result when the mic is tapped to stop. Gboard stops the dictation (and
-        //     tears down the oration/ASR session) immediately, so Speech Services' final result for the
-        //     current utterance arrives afterwards and is ignored; the last partial is what stays on
-        //     screen. Hold a keyboard stop until the final text was received (or a timeout).
-        val finalExt = "Lapp/template/extension/gboard/FinalWait;"
-        // DictationLogger.onTextReceived(Duration, boolean isFinal, String text, ...): every recognized
-        // text passes through here, partial or final.
-        val finalLog = "Final text received: same as last partial: %b [SD]"
-        val textSites = methodsWithString(finalLog)
-        if (textSites.size != 1) throw PatchException("onTextReceived not found (${textSites.size})")
-        textSites.forEach { (cd, m) ->
-            val pt = m.parameterTypes.map(CharSequence::toString)
-            if (pt.size != 4 || pt[1] != "Z" || pt[2] != "Ljava/lang/String;") throw PatchException("onTextReceived signature changed: $pt")
-            mutable(cd, m).addInstructions(0, "invoke-static {p2, p3}, $finalExt->onText(ZLjava/lang/String;)V")
+        // --- Learning from corrections. Gboard compares how words sound, with a small pronunciation file
+        //     it normally downloads; it's added while patching like the files above.
+        val learnExt = "Lapp/template/extension/gboard/VoiceLearning;"
+        resourceFile("assets/mp_g2p/en-US.zip").let { out ->
+            out.parentFile.mkdirs()
+            val bundled = SpeechServicesAnchor::class.java.classLoader.getResourceAsStream("gboard/g2p/en-US.zip")
+            if (bundled != null) bundled.use { i -> out.outputStream().use { o -> i.copyTo(o) } }
+            else downloadGoogleFile(PRONUNCIATION_FILE, PRONUNCIATION_FILE_HASH, out)
         }
-        val stopLog = "Stopping %s with status %s [SD]"
-        val stopSites = methodsWithString(stopLog)
-        if (stopSites.size != 1) throw PatchException("Dictation.stop not found (${stopSites.size})")
-        val (stopCd, stopM) = stopSites[0]
-        val stopInsns = stopM.implementation!!.instructions.toList()
-        // Shape: monitor-enter; ...compareAndSet(stopping)...; if-nez -> real stop; else
-        // "already stopping" block that returns the existing stop future. Reuse that block.
-        val firstIf = stopInsns.indexOfFirst { it.opcode == Opcode.IF_NEZ }
-        if (stopInsns[0].opcode != Opcode.MONITOR_ENTER || firstIf < 0 ||
-            stopInsns[firstIf + 1].opcode != Opcode.IGET_OBJECT || stopM.parameterTypes.size != 1 ||
-            AccessFlags.STATIC.isSet(stopM.accessFlags)
-        ) throw PatchException("Dictation.stop has an unexpected shape")
-        mutable(stopCd, stopM).apply {
-            val alreadyStopping = getInstruction(firstIf + 1)
+        val learnSites = methodsWithString("maybeInit", "DataShare disabled by flag. [SDG]")
+        if (learnSites.size != 1) throw PatchException("Correction learning not found (${learnSites.size})")
+        val (learnCd, learnStart) = learnSites[0]
+        // Nothing is learned in incognito: Gboard's own "is the keyboard incognito" check (static, reads
+        // the field its dump loads right before printing "incognitoMode = ").
+        val incognitoDumps = methodsWithString("incognitoMode = ")
+        if (incognitoDumps.size != 1) throw PatchException("Incognito state not found (${incognitoDumps.size})")
+        val incognitoField = incognitoDumps[0].second.implementation!!.instructions.toList().let { l ->
+            l.take(l.indexOfFirst { it.string() == "incognitoMode = " }).last {
+                it.opcode == Opcode.IGET_BOOLEAN && it.field()!!.definingClass == incognitoDumps[0].first.type
+            }.field()!!
+        }
+        val isIncognito = incognitoDumps[0].first.methods.singleOrNull { m ->
+            AccessFlags.STATIC.isSet(m.accessFlags) && m.returnType == "Z" && m.parameterTypes.isEmpty() &&
+                m.implementation?.instructions?.any {
+                    it.opcode == Opcode.IGET_BOOLEAN && it.field()!!.matches(incognitoField)
+                } == true
+        } ?: throw PatchException("Incognito check not found")
+        mutable(learnCd, learnStart).apply {
+            if (returnType != "V" || implementation!!.registerCount - 1 - parameterTypes.size < 1) {
+                throw PatchException("Correction learning has an unexpected shape")
+            }
             addInstructionsWithLabels(
-                1,
+                0,
                 """
-                    const-string v0, "${stopM.name}"
-                    invoke-static {p0, p1, v0}, $finalExt->shouldDefer(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)Z
+                    invoke-static {}, ${isIncognito.definingClass}->${isIncognito.name}()Z
                     move-result v0
-                    if-nez v0, :mp_hold_stop
+                    if-eqz v0, :mplearn
+                    return-void
                 """,
-                app.morphe.patcher.util.smali.ExternalLabel("mp_hold_stop", alreadyStopping),
+                app.morphe.patcher.util.smali.ExternalLabel("mplearn", getInstruction(0)),
+            )
+        }
+        // Folder of the pronunciation file for a language tag.
+        val soundLookup = learnCd.methods.singleOrNull {
+            !AccessFlags.STATIC.isSet(it.accessFlags) && it.returnType == "Ljava/lang/String;" &&
+                it.parameterTypes.map(CharSequence::toString) == listOf("Ljava/lang/String;")
+        } ?: throw PatchException("Pronunciation file lookup not found")
+        mutable(learnCd, soundLookup).apply {
+            if (implementation!!.registerCount < 3) throw PatchException("No free register in pronunciation file lookup")
+            addInstructionsWithLabels(
+                0,
+                """
+                    invoke-static {p1}, $learnExt->soundsFolder(Ljava/lang/String;)Ljava/lang/String;
+                    move-result-object v0
+                    if-eqz v0, :mpsounds
+                    return-object v0
+                """,
+                app.morphe.patcher.util.smali.ExternalLabel("mpsounds", getInstruction(0)),
             )
         }
 
@@ -659,6 +667,116 @@ val advancedVoiceTypingPatch = patch(
         }
         if (focusPrefs == 0) throw PatchException("Voice settings screens not found")
 
+        // --- "Punctuation from Speech Services" switch. On: add the formatting block to the recognition request
+        //     (Gboard only does so when its advanced features are off). The request builder reads the
+        //     long dictation tag from its config, then "if (context.basicMode) add formatting block".
+        val punctExt = "Lapp/template/extension/gboard/SpeechPunctuation;"
+        val builders = methodsWithString("getStartActionRequest", "ENHANCED_VOICE_DICTATION")
+        if (builders.size != 1) throw PatchException("Recognition request builder not found (${builders.size})")
+        builders.forEach { (cd, m) ->
+            val insns = m.implementation!!.instructions.toList()
+            val blockSites = insns.indices.filter { i ->
+                if (i + 5 >= insns.size || insns[i].opcode != Opcode.IGET_BOOLEAN ||
+                    insns[i + 1].opcode != Opcode.IF_EQZ || insns[i + 2].opcode != Opcode.SGET_OBJECT
+                ) return@filter false
+                // The block's message type: exactly two switches ("on" + "hide trailing draft punctuation").
+                val type = ((insns[i + 2] as ReferenceInstruction).reference as FieldReference).type
+                val def = classDefByOrNull(type) ?: return@filter false
+                val inst = def.fields.filter { !AccessFlags.STATIC.isSet(it.accessFlags) }.map { it.type }
+                inst.sorted() == listOf("I", "Z", "Z")
+            }
+            if (blockSites.size != 1) throw PatchException("Formatting block not found (${blockSites.size})")
+            val site = blockSites[0]
+            val r = (insns[site] as TwoRegisterInstruction).registerA
+            if (r > 15) throw PatchException("Formatting block register too high")
+            mutable(cd, m).addInstructions(
+                site + 1,
+                """
+                    invoke-static {v$r}, $punctExt->request(Z)Z
+                    move-result v$r
+                """,
+            )
+        }
+
+        // --- ... and clear the "auto punctuation" option Gboard passes
+        //     to its own formatter (the option it clears itself when Auto-punctuation is off).
+        val nfi = classDefByOrNull("Lcom/google/android/libraries/inputmethod/voice/smartdictation/service/formatter/NativeFormatterImpl;")
+            ?: throw PatchException("NativeFormatterImpl not found")
+        val fmtCall = nfi.methods.single { m ->
+            m.name == "a" && m.parameterTypes.size == 2 && !AccessFlags.STATIC.isSet(m.accessFlags)
+        }
+        val reqType = fmtCall.parameterTypes[0].toString()
+        val optType = fmtCall.parameterTypes[1].toString()
+        val autoPunct = classDefByOrNull(optType)?.fields?.singleOrNull { it.name == "d" && it.type == "Z" }
+            ?: throw PatchException("Formatter auto-punctuation option not found")
+        var punctSites = 0
+        methodsWithString("InteractiveFormatter.java").forEach { (cd, m) ->
+            val insns = m.implementation!!.instructions.toList()
+            val call = insns.indexOfFirst { i ->
+                i.opcode == Opcode.INVOKE_INTERFACE && ((i as ReferenceInstruction).reference as MethodReference)
+                    .parameterTypes.map(CharSequence::toString) == listOf(reqType, optType)
+            }
+            if (call < 1) return@forEach
+            val inv = insns[call] as FiveRegisterInstruction
+            // The instruction before the call loads a value that is never used; its register is free.
+            val prev = insns[call - 1]
+            if (prev.opcode != Opcode.IGET_OBJECT) throw PatchException("Unexpected formatter call shape")
+            val tmp = (prev as TwoRegisterInstruction).registerA
+            if (tmp in listOf(inv.registerC, inv.registerD, inv.registerE)) throw PatchException("No scratch register for formatter options")
+            val mm = mutable(cd, m)
+            val callInsn = mm.getInstruction(call)
+            mm.addInstructionsWithLabels(
+                call,
+                """
+                    invoke-static {}, $punctExt->on()Z
+                    move-result v$tmp
+                    if-eqz v$tmp, :mpfmtcall
+                    const/4 v$tmp, 0x0
+                    iput-boolean v$tmp, v${inv.registerE}, $optType->${autoPunct.name}:Z
+                """,
+                app.morphe.patcher.util.smali.ExternalLabel("mpfmtcall", callInsn),
+            )
+            punctSites++
+        }
+        if (punctSites != 1) throw PatchException("Formatter options call not found ($punctSites)")
+
+        // --- Voice commands and spoken emoji are looked up by exact phrase, so "Clear all." isn't "clear
+        //     all". Gboard strips punctuation for that lookup only when it expects Speech Services to
+        //     punctuate (speech enhancement); with the switch on it does. The typed text is not affected.
+        val stripSites = methodsWithString("[,.!?]")
+        if (stripSites.size != 1) throw PatchException("Command text cleanup not found (${stripSites.size})")
+        stripSites.forEach { (cd, m) ->
+            val insns = m.implementation!!.instructions.toList()
+            val at = insns.indexOfFirst { it.string() == "[,.!?]" }
+            if (at < 3 || insns[at - 1].opcode != Opcode.IF_EQZ || insns[at - 2].opcode != Opcode.MOVE_RESULT ||
+                insns[at - 3].method()?.returnType != "Z"
+            ) throw PatchException("Command text cleanup has an unexpected shape")
+            val r = (insns[at - 1] as OneRegisterInstruction).registerA
+            if (r > 15) throw PatchException("Command text cleanup register too high")
+            mutable(cd, m).addInstructions(
+                at - 1,
+                """
+                    invoke-static {v$r}, $punctExt->strip(Z)Z
+                    move-result v$r
+                """,
+            )
+        }
+
+        listOf("res/xml/setting_voice.xml", "res/xml/setting_traditional_voice.xml").forEach { path ->
+            resourceXml(path).use { xml ->
+                val screen = xml.elements("PreferenceScreen").first()
+                val useVoiceKey = screen.children.firstOrNull { it.tag.endsWith("ColoredBackgroundSwitchPreference") }
+                    ?.attribute("android:key")
+                screen.appendChild("SwitchPreferenceCompat") {
+                    if (useVoiceKey != null) setAttribute("android:dependency", useVoiceKey)
+                    setAttribute("android:key", "mp_voice_speech_punctuation")
+                    setAttribute("android:defaultValue", "false")
+                    setAttribute("android:title", "Punctuation from Speech Services")
+                    setAttribute("android:summary", "Turn off to use Gboard's own punctuation.")
+                }
+            }
+        }
+
         // --- Project link at the top of Settings > About.
         resourceXml("res/xml/setting_about.xml").use { xml ->
             xml.elements("PreferenceScreen").first().insertChild(0, "Preference") {
@@ -687,6 +805,93 @@ val advancedVoiceTypingPatch = patch(
             }
         }
     }
+}
+
+private const val FORMATTER_FILES = "dl.google.com/gboard/klp/experiment/smartdictation/en/"
+
+/** Gboard's punctuation / emoji files (Google's, about 5 MB) and their SHA-256. */
+private val FORMATTER_FILE_HASHES = mapOf(
+    "punctuation_model.tflite" to
+        "75640022c793e9ab92968f59a108318d4dafa8ea95b7ec62d68f516c9ce733cf",
+    "capitalization_model.tflite" to
+        "30a93b4d656802a21035daa33be1d632cc1086b23299f618f249da554896f775",
+    "capitalization_vocab.txt" to
+        "38a125c90d28566a13facca5dcf750e9950279ccffb19ed7e656452f9bd441ea",
+    "spoken_punctuation_model.tflite" to
+        "4bada1e85d43072389a6042852f7a533d9b3c3ca408fe968f2f8c7af6322034e",
+    "spoken_punctuation_config.binarypb" to
+        "5a22bb42af06aa4dc180c1dbee56cf5e7031d82c48b4ee22a4934415c8fd5afc",
+    "spoken_emojis_patterns.binarypb" to
+        "b9269968d5febade3ec73a91afae3761bb222df12ebf67cde04127cc0ec07d20",
+    "corrections_query_alternatives.binarypb" to
+        "d2e5e5e5be8fa16e969327adfce7827816f101072e256573dea7b6ed18de961c",
+)
+
+/** How English words sound (Google's, 175 KB), for learning from corrections. */
+private const val PRONUNCIATION_FILE = "dl.google.com/android/voice/gboard/g2p_resources/en-US/g2p_resources.zip"
+private const val PRONUNCIATION_FILE_HASH = "c734f67772f5bbccc11f92d519c2a0862ca1547ea572e58c90781bd1d718bbdd"
+
+/**
+ * Fetches one of those files from Google. On phones, patching runs in a bare process that may not find
+ * the system's trusted certificates, so HTTPS is tried as is, then with the certificates read from the
+ * system folders. The last resort is plain HTTP, where the file must match its known SHA-256.
+ */
+private fun downloadGoogleFile(address: String, sha256: String, out: java.io.File) {
+    val name = address.substringAfterLast('/')
+    val errors = mutableListOf<String>()
+    fun attempt(label: String, url: String, checkHash: Boolean, ssl: () -> javax.net.ssl.SSLSocketFactory?): Boolean =
+        try {
+            val conn = java.net.URI(url).toURL().openConnection() as java.net.HttpURLConnection
+            ssl()?.let { (conn as javax.net.ssl.HttpsURLConnection).sslSocketFactory = it }
+            conn.connectTimeout = 20_000
+            conn.readTimeout = 30_000
+            val bytes = try {
+                if (conn.responseCode != 200) throw java.io.IOException("HTTP ${conn.responseCode}")
+                conn.inputStream.use { it.readBytes() }
+            } finally {
+                conn.disconnect()
+            }
+            if (bytes.isEmpty()) throw java.io.IOException("empty file")
+            if (checkHash) {
+                val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+                if (hash != sha256) throw java.io.IOException("unexpected file content")
+            }
+            out.writeBytes(bytes)
+            true
+        } catch (e: Exception) {
+            errors += "$label: $e"
+            false
+        }
+    repeat(2) {
+        if (attempt("https", "https://$address", false) { null }) return
+        if (attempt("https, system certificates", "https://$address", false) { systemCertificates }) return
+        if (attempt("http, checked", "http://$address", true) { null }) return
+    }
+    throw PatchException(
+        "Couldn't download $name from Google. Patching needs internet: check the connection and patch again.\n" +
+            errors.distinct().joinToString("\n"),
+    )
+}
+
+/** TLS that trusts the certificates in the system's own folders (Android 14+, older Android, Linux). */
+private val systemCertificates: javax.net.ssl.SSLSocketFactory by lazy {
+    val store = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType()).apply { load(null, null) }
+    val factory = java.security.cert.CertificateFactory.getInstance("X.509")
+    val folder = listOf("/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts", "/etc/ssl/certs")
+        .map { java.io.File(it) }.firstOrNull { !it.listFiles().isNullOrEmpty() }
+        ?: throw java.io.IOException("no system certificates found")
+    var n = 0
+    folder.listFiles()!!.filter { it.isFile }.forEach { f ->
+        try {
+            f.inputStream().buffered().use { store.setCertificateEntry("ca${n++}", factory.generateCertificate(it)) }
+        } catch (_: Exception) {
+            // Not a certificate: skip it.
+        }
+    }
+    val trust = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm())
+    trust.init(store)
+    javax.net.ssl.SSLContext.getInstance("TLS").apply { init(null, trust.trustManagers, null) }.socketFactory
 }
 
 /** Direct AudioManager.requestAudioFocus / abandonAudioFocusRequest(AudioFocusRequest) calls. */
