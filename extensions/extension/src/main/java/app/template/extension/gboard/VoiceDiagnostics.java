@@ -21,7 +21,12 @@ import java.util.regex.Pattern;
  */
 @SuppressWarnings("unused")
 public final class VoiceDiagnostics {
-    private static final int MAX_LINES = 600;
+    private static final int MAX_LINES = 1200;
+    /** Repeated many times a second and never useful. */
+    private static final String[] NOISE = {
+            "Speech enhancement is disabled because", "#onAudioData:", "Processing audio, id", "animateTo:",
+            "still incomplete after a setter", "null helper is returned",
+    };
     private static final ArrayDeque<String> LINES = new ArrayDeque<>();
     private static final Map<Integer, String> NAMES = new HashMap<>();
     private static final Pattern ELIGIBILITY = Pattern.compile("(eligibility: )(-?\\d+)");
@@ -96,6 +101,7 @@ public final class VoiceDiagnostics {
     };
 
     private static boolean relevant(String fmt) {
+        for (String n : NOISE) if (fmt.contains(n)) return false;
         for (String k : KEYWORDS) {
             if (fmt.contains(k)) return true;
         }
@@ -136,7 +142,7 @@ public final class VoiceDiagnostics {
      * Gboard's latest eligibility for English (US) voice typing, or -1 if unknown. Reads the saved
      * log too: the keyboard and the settings screen may run in different processes.
      */
-    static int lastEligibility() {
+    public static int lastEligibility() {
         int found = lastEligibility;
         try {
             File f = file();
@@ -173,6 +179,7 @@ public final class VoiceDiagnostics {
     }
 
     private static void add(String line) {
+        if (sideProcess()) return; // the log file belongs to the keyboard's own process
         String stamped = new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date()) + "  "
                 + (line.length() > 300 ? line.substring(0, 300) + "\u2026" : line);
         synchronized (LINES) {
@@ -190,8 +197,16 @@ public final class VoiceDiagnostics {
         }
     }
 
+    private static boolean sideProcess() {
+        try {
+            return android.app.Application.getProcessName().contains(":");
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private static File file() {
-        Context c = SmartDictationData.appContext();
+        Context c = GboardPrefs.appContext();
         return c == null ? null : new File(c.getFilesDir(), "voice_diagnostics.txt");
     }
 
@@ -229,7 +244,7 @@ public final class VoiceDiagnostics {
     }
 
     /** All kept lines, oldest first. */
-    static String dump() {
+    public static String dump() {
         synchronized (LINES) {
             ensureLoaded();
             persist();

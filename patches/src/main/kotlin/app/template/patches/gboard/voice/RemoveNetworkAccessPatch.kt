@@ -9,8 +9,14 @@ import app.morphe.patcher.patch.classDefByOrNull
 import app.morphe.patcher.patch.classDefForEach
 import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
+import app.morphe.patcher.patch.resourceFile
 import app.morphe.patcher.patch.resourceXml
+import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
+import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
@@ -29,6 +35,7 @@ private val NETWORK_PERMISSIONS = listOf(
 // Gboard modules that only work online. Found by the name each module logs with.
 private val ONLINE_MODULES = listOf(
     "GifAccessPointProviderModule",        // GIF button
+    "GifExtensionImpl",                    // GIF keyboard
     "StickerAccessPointProviderModule",    // Sticker button
     "StickerExtension",                    // Sticker keyboard
     "CustomStickerKeyboardProviderModule", // Custom stickers
@@ -56,6 +63,13 @@ private val ONLINE_SETTINGS = mapOf(
     "res/xml/setting_privacy.xml" to listOf(
         "enable_user_metrics", "user_enable_federated_training", "setting_privacy_voice_category_key",
     ),
+)
+
+// Texts that still promise those features.
+private val TEXTS = mapOf(
+    "Emojis, stickers & GIFs" to "Emojis",
+    "Emojis, Stickers & GIFs" to "Emojis",
+    "Search emojis, GIFs and more" to "Search emojis",
 )
 
 @Suppress("unused")
@@ -120,32 +134,40 @@ val removeNetworkAccessPatch = patch(
             m.parameterTypes.map(CharSequence::toString) == listOf("Ljava/lang/String;", "Ljava/util/function/BiPredicate;")
         }.name
         val impl = classField[1] // the implementation class (both are the same for these modules)
-        if ((ctor.implementation?.registerCount ?: 0) - 2 < 3) throw PatchException("module definition: no free registers")
-
         val checks = moduleClasses.values.toSet().joinToString("\n") { t ->
             "const-class v1, $t\nif-eq v0, v1, :mp_block"
         }
-        mutableClassDefBy(defClass).methods.first { it.name == "<init>" && it.parameterTypes.size == 1 }.apply {
-            addInstructionsWithLabels(
+        // The constructor has no spare registers, so the work is done in a method of its own.
+        mutableClassDefBy(defClass).apply {
+            val helper = MutableMethod(
+                ImmutableMethod(
+                    type, "mpOnlineModule", listOf(ImmutableMethodParameter(builderType, null, null)), "V",
+                    AccessFlags.PUBLIC.value or AccessFlags.STATIC.value, null, null, MutableMethodImplementation(4),
+                ),
+            )
+            helper.addInstructions(
                 0,
                 """
                     invoke-static {}, $NO_NET_EXT->forceOffOnce()V
-                    iget-object v0, p1, $builderType->$impl:Ljava/lang/Class;
+                    iget-object v0, p0, $builderType->$impl:Ljava/lang/Class;
                     $checks
-                    goto :mp_keep
+                    return-void
                     :mp_block
                     sget-object v2, $NO_NET_EXT->NEVER:Ljava/util/function/BiPredicate;
                     const-string v1, "mp_online_feature"
-                    iget-object v0, p1, $builderType->${condField.name}:$condType
+                    iget-object v0, p0, $builderType->${condField.name}:$condType
                     if-nez v0, :mp_have
                     new-instance v0, $condType
                     invoke-direct {v0}, $condType-><init>()V
-                    iput-object v0, p1, $builderType->${condField.name}:$condType
+                    iput-object v0, p0, $builderType->${condField.name}:$condType
                     :mp_have
                     invoke-virtual {v0, v1, v2}, $condType->$condAdd(Ljava/lang/String;Ljava/util/function/BiPredicate;)V
+                    return-void
                 """,
-                app.morphe.patcher.util.smali.ExternalLabel("mp_keep", getInstruction(0)),
             )
+            methods.add(helper)
+            methods.first { it.name == "<init>" && it.parameterTypes.size == 1 }
+                .addInstructions(0, "invoke-static {p1}, $type->mpOnlineModule($builderType)V")
         }
 
         // --- 3) Settings entries for those features. Keys are string references (obfuscated names),
@@ -157,6 +179,47 @@ val removeNetworkAccessPatch = patch(
                 strings[n] = e.text
             }
         }
+        val renamed = mutableSetOf<String>()
+        listOf("res/values/strings.xml", "res/values-en-rGB/strings.xml", "res/values-en-rCA/strings.xml",
+            "res/values-en-rAU/strings.xml", "res/values-en-rIN/strings.xml").forEach { path ->
+            if (path != "res/values/strings.xml" && !resourceFile(path).exists()) return@forEach
+            resourceXml(path).use { xml ->
+                xml.elements("string").forEach { e ->
+                    val was = e.text.replace("&amp;", "&")
+                    TEXTS[was]?.let {
+                        e.text = it
+                        renamed += was
+                    }
+                }
+            }
+        }
+        if (renamed != TEXTS.keys) throw PatchException("GIF texts not found: ${TEXTS.keys - renamed}")
+
+        // The tabs under the emoji keyboard: Gboard asks a provider for the GIF and sticker ones, and
+        // "no tab" is one of its answers.
+        val gifTab = "Lcom/google/android/apps/inputmethod/libs/expression/extension/IGifKeyboardExtension;"
+        val stickerTab = "Lcom/google/android/apps/inputmethod/libs/expression/extension/IStickerExtension;"
+        var tabs = 0
+        classDefForEach { cd ->
+            cd.methods.forEach { m ->
+                val insns = m.implementation?.instructions?.toList() ?: return@forEach
+                if (m.parameterTypes.size != 4 || m.parameterTypes[2].toString() != "Landroid/view/inputmethod/EditorInfo;") return@forEach
+                val classes = insns.filter { it.opcode == Opcode.CONST_CLASS }
+                    .map { ((it as ReferenceInstruction).reference as com.android.tools.smali.dexlib2.iface.reference.TypeReference).type }
+                if (gifTab !in classes || stickerTab !in classes) return@forEach
+                val none = insns.filter { it.opcode == Opcode.SGET_OBJECT }
+                    .map { (it as ReferenceInstruction).reference as com.android.tools.smali.dexlib2.iface.reference.FieldReference }
+                    .distinctBy { it.type }
+                    .single { classDefByOrNull(it.type)?.superclass == m.returnType }
+                mutableClassDefBy(cd).methods.single {
+                    it.name == m.name && it.parameterTypes.map(CharSequence::toString) == m.parameterTypes.map(CharSequence::toString) &&
+                        it.returnType == m.returnType
+                }.addInstructions(0, "sget-object p0, ${none.definingClass}->${none.name}:${none.type}\nreturn-object p0")
+                tabs++
+            }
+        }
+        if (tabs != 1) throw PatchException("GIF tab not found ($tabs)")
+
         fun keyOf(raw: String) = if (raw.startsWith("@string/")) strings[raw.removePrefix("@string/")] ?: raw else raw
         ONLINE_SETTINGS.forEach { (path, keys) ->
             resourceXml(path).use { xml ->
@@ -203,7 +266,7 @@ private fun installNetGuard() {
                     else -> call.registerD to "address(Ljava/net/SocketAddress;)Ljava/net/SocketAddress;"
                 }
                 if (reg > 15) throw PatchException("NetGuard: register v$reg too high in ${cd.type}->${m.name}")
-                m.addInstructions(i, "invoke-static {v$reg}, $NET_GUARD->$smali\nmove-result-object v$reg")
+                m.insertInPath(i, "invoke-static {v$reg}, $NET_GUARD->$smali\nmove-result-object v$reg")
                 sites++
             }
         }

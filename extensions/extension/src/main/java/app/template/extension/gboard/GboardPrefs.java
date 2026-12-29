@@ -36,6 +36,15 @@ public final class GboardPrefs {
         }
     }
 
+    /** Turns a switch of Gboard's back on if it was turned off (never set means on). */
+    public static void ensureOn(String key) {
+        try {
+            SharedPreferences p = raw(appContext());
+            if (p != null && p.contains(key) && !p.getBoolean(key, true)) p.edit().putBoolean(key, true).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
     @SuppressLint({"PrivateApi", "DiscouragedPrivateApi"})
     static Context appContext() {
         try {

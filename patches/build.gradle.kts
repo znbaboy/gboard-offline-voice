@@ -4,7 +4,7 @@ patches {
     // TODO: Update this section with your project details.
     about {
         name = "Gboard Offline Voice Patches"
-        description = "Download and use Gboard offline voice model without Google Play services"
+        description = "Offline advanced voice typing for Gboard, without network access"
         source = "git@github.com:UserXYZ/morphe-patches.git"
         author = "Awesome dev"
         contact = "na"
@@ -24,7 +24,7 @@ dependencies {
 
 tasks {
     register<JavaExec>("generatePatchesList") {
-        description = "Build patch with patch list"
+        description = "Offline advanced voice typing for Gboard, without network access"
 
         dependsOn(build)
 
